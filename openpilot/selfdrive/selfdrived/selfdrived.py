@@ -118,6 +118,8 @@ class SelfdriveD:
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_active = self.params.get("ChestnutActive")
+    self.gpu_on_lan_loading = self.params.get_bool("GpuOnLanLoading")
+    self.gpu_on_lan_active = self.params.get("GpuOnLanActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
@@ -194,7 +196,7 @@ class SelfdriveD:
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
 
-    loading = self.chestnut_loading
+    loading = self.chestnut_loading or self.gpu_on_lan_loading
     if self.big_model_loading and not loading:
       self.big_model_ready_t = time.monotonic()
       self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
@@ -204,6 +206,9 @@ class SelfdriveD:
 
     big_active = self.chestnut_active
     chestnut_present = self.sm['deviceState'].chestnutPresent
+    if big_active is None:  # the big model on a computer on the network (lan gpu) instead, same rules
+      big_active = self.gpu_on_lan_active
+      chestnut_present = big_active is not None
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
     if big_failed and not self.big_model_failed:
@@ -672,6 +677,8 @@ class SelfdriveD:
     while not evt.is_set():
       self.chestnut_loading = self.params.get_bool("ChestnutLoading")
       self.chestnut_active = self.params.get("ChestnutActive")
+      self.gpu_on_lan_loading = self.params.get_bool("GpuOnLanLoading")
+      self.gpu_on_lan_active = self.params.get("GpuOnLanActive")
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
