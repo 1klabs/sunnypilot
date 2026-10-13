@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import codecs
+import math
 from pathlib import Path
 import pickle
 import numpy as np
@@ -16,7 +17,15 @@ from openpilot.sunnypilot.modeld_v2.compile_modeld import (POLICY_INPUTS, derive
                                                            make_split_input_queues, make_supercombo_input_queues)
 from openpilot.sunnypilot.modeld_v2.stock_dependencies import make_input_queues as stock_make_input_queues, nv12_copy_size
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
+from tinygrad.device import Buffer
+from tinygrad.dtype import DType, dtypes
 from tinygrad.tensor import Tensor
+from tinygrad.uop.ops import UOp
+
+
+def input_view(buffer: Buffer, shape: tuple[int, ...], dtype: DType, offset: int) -> Tensor:
+  view = buffer.view(math.prod(shape) * dtype.itemsize, offset).ensure_allocated()
+  return Tensor(UOp.from_buffer(view, dtype)).reshape(shape)
 
 
 class BaseModelAdapter:
@@ -171,6 +180,8 @@ class NativeTinygradAdapter(BaseModelAdapter):
                          for name, (shape, dtype) in self.input_shapes.items() if name in self.state_pairs}
     shapes = host_shapes({name: shape for name, (shape, _) in self.input_shapes.items()}, self.state_pairs)
     offsets, packed = pack_layout(shapes, 0 if self.split else self.warp_frame_size)
+    self._input_offsets = offsets
+    self._lan_warp = None
     self.packed_input = np.zeros(packed, dtype=np.uint8)
     self.host = Tensor(self.packed_input, device='NPY')
     self.numpy_inputs = {name: np.ndarray(shape, dtype=np.float32, buffer=self.packed_input, offset=offsets[name])
@@ -202,7 +213,22 @@ class NativeTinygradAdapter(BaseModelAdapter):
     for key in self.state_pairs:
       self.input_queues[key].assign(0).realize()
 
-  def run(self):
+  def warp(self) -> Tensor:
+    # the fused run warps on the device without exposing new_img, so lan gpu runs the warp on its own
+    if self._lan_warp is None:
+      warp_name = f'{"big_" if self.chestnut else ""}driving_warp_{self.cam_w}x{self.cam_h}_tinygrad.pkl'
+      self._lan_warp = load_model(str(Path(BASEDIR) / "openpilot/sunnypilot/modeld_v2/models" / warp_name), cache=False)['run']
+      self._lan_input = Tensor(self.packed_input, device=self.model_device)._buffer()
+      self._lan_warp_inputs = {'M_inv': input_view(self._lan_input, (2, 3, 3), dtypes.float32, self._input_offsets['tfm'])}
+      if not self.split:  # split-frame warps take the camera buffers (frame_inputs) instead
+        self._lan_warp_inputs['input_frame'] = input_view(self._lan_input, self.frames.shape, dtypes.uint8, self._input_offsets['frames'])
+    self._lan_input.copy_from(self.host._buffer())
+    return self._lan_warp(**self._lan_warp_inputs, **self.frame_inputs)
+
+  def run(self, after_warp=None):
+    if after_warp is not None:
+      self.lan_img = self.warp()
+      after_warp()
     self.run_model(host=self.host, **self.input_queues, **self.frame_inputs, output_buffers=self.outputs)
     for name, next_name in self.state_pairs.items():
       self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
