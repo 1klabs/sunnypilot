@@ -159,6 +159,35 @@ class TestPlainArtifact(OpenpilotTestCase):
     for name in ("outputs", "next_state_feat_q"):
       assert np.array_equal(out[name].numpy(), expected["output_buffers"][name].numpy()), name
 
+  def test_lan_warp_loads_before_the_first_frame(self):  # lan gpu loads it while modeld starts, with no camera frame yet
+    from openpilot.sunnypilot.modeld_v2 import model_adapters
+    from tinygrad import Tensor
+    models = os.path.join(self.tmp.name, "openpilot/sunnypilot/modeld_v2/models")
+    os.makedirs(models, exist_ok=True)
+    path = os.path.join(models, f"driving_warp_{CAM_W}x{CAM_H}_tinygrad.pkl")
+    frames = {name: self.rng.integers(0, 256, FRAME_SIZE, dtype=np.uint8) for name in ("img", "big_img")}
+    warped = []
+    for split in ([], ["frame", "big_frame"]):
+      with mock.patch.object(sys, "argv", ["compile_warp", "--frame", FRAME, "--warp-to", f"{MODEL_W}x{MODEL_H}", "--output", path,
+                                           *(["--split-frames"] if split else [])]):
+        compile_warp.main()
+      adapter = model_adapters.NativeTinygradAdapter.__new__(model_adapters.NativeTinygradAdapter)
+      offsets, packed = pack_layout(HOST, 0 if split else FRAME_SIZE)
+      packed_input = np.zeros(packed, np.uint8)
+      adapter.__dict__ |= {"is_native": True, "frame_copy_size": FRAME_SIZE, "chestnut": False, "cam_w": CAM_W, "cam_h": CAM_H,
+                           "model_device": "CPU", "split": split, "frame_inputs": {}, "_blob_cache": {}, "_lan_warp": None,
+                           "_input_offsets": offsets, "packed_input": packed_input, "host": Tensor(packed_input, device="NPY"),
+                           "frames": packed_input[offsets["frames"]:].reshape(2, -1), "warp_frame_size": FRAME_SIZE, "_vision_input_names": ["img", "big_img"],
+                           "_road_key": "img", "_wide_key": "big_img",
+                           "numpy_inputs": {"tfm": np.ndarray((2, 3, 3), np.float32, packed_input, offsets["tfm"])}}
+      with mock.patch.object(model_adapters, "BASEDIR", self.tmp.name):
+        adapter.load_lan_warp()
+      assert not adapter.frame_inputs  # the blank frames are gone
+      adapter.numpy_inputs["tfm"][:] = np.eye(3)
+      adapter.copy_frames(frames)
+      warped.append(adapter.warp().numpy().copy())
+    assert warped[0].any() and np.array_equal(*warped)
+
   def test_tinygrad_api_the_loader_reads(self):
     import tinygrad.engine.jit as jit
     from tinygrad.device import Buffer, TinyELF
