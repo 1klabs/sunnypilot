@@ -225,6 +225,12 @@ class NativeTinygradAdapter(BaseModelAdapter):
     self._lan_input.copy_from(self.host._buffer())
     return self._lan_warp(**self._lan_warp_inputs, **self.frame_inputs)
 
+  def load_lan_warp(self) -> None:
+    # a split-frame warp takes the camera buffers as inputs, and there are none before the first frame: blank ones stand in
+    self.copy_frames(self.get_dummy_inputs()[0])
+    self.warp()
+    self.frame_inputs.clear()
+
   def run(self, remote=None):
     if remote is not None:
       return remote()  # the big model on a computer on the network drives instead of this one (lan gpu)
