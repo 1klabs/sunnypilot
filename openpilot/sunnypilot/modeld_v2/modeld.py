@@ -533,6 +533,7 @@ def main(demo=False):
 
     mt1 = time.perf_counter()
     try:
+      lan_clear_turn = turn_clear_due
       if turn_clear_due:
         turn_clear_due = False
         # small model first: it takes over if the chestnut clear raises
@@ -543,9 +544,9 @@ def main(demo=False):
       gpu_on_lan_remote = None
       if gpu_on_lan is not None:
         action_t = np.array([lat_action_t, long_action_t], dtype=np.float32)  # the server model takes it, the local one may not
-        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t: (g.infer(  # noqa: E731
+        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t, clear=lan_clear_turn: (g.infer(  # noqa: E731
           m.adapter.warp().numpy(), m.numpy_inputs[m.desire_key], m.numpy_inputs.get('traffic_convention', tc),
-          m.numpy_inputs.get('action_t', at)), g.output_slices)
+          m.numpy_inputs.get('action_t', at), clear_turn_desire=clear), g.output_slices)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, gpu_on_lan_remote)
       big_on_lan = gpu_on_lan_remote is not None
     except Exception:
@@ -586,6 +587,8 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
       modelv2_send.modelV2.big = model.chestnut or big_on_lan
+      if big_on_lan:
+        drivingdata_send.drivingModelData.big = True
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
