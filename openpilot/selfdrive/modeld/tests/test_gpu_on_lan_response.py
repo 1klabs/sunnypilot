@@ -20,10 +20,10 @@ def response(frame="0", outputs=None, *, header=None, extra=b"", history=1, faul
 
 def client(*replies, support=True):
   c = lan.GpuOnLan("127.0.0.1")
-  info = {"parameters": {"output_slices": json.dumps({"action": [0, 2]})},
-          "outputs": [{"name": "outputs", "shape": [1, 3], "datatype": "FP32"}]}
+  parameters: dict[str, str | bool] = {"output_slices": json.dumps({"action": [0, 2]})}
   if support:
-    info["parameters"]["clear_turn_desire"] = True
+    parameters["clear_turn_desire"] = True
+  info = {"parameters": parameters, "outputs": [{"name": "outputs", "shape": [1, 3], "datatype": "FP32"}]}
   meta = Mock(status=200, read=Mock(return_value=json.dumps(info).encode()))
   conn = Mock()
   conn.getresponse.side_effect = [Mock(status=200), meta, *replies]
@@ -65,7 +65,9 @@ class TestResponse(unittest.TestCase):
       c, conn = client(response(), response("1", history=2), response("2", history=3), support=capable)
       for i in range(3):
         a = frame(c, i == 1)
-        assert a.flags.writeable and a.tolist() == [1., 2., 3.]
+        assert a.tolist() == [1., 2., 3.]
+        a[0] = -1.  # modeld parses in place
+        assert a[0] == -1.
         args = conn.request.call_args
         n = int(args.kwargs["headers"]["Inference-Header-Content-Length"])
         body = args.kwargs["body"]
