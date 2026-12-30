@@ -7,11 +7,10 @@ model's temporal state. The inputs are the driving model's non-state inputs (new
 traffic_convention, action_t); the server keeps the state_* tensors, like Triton's implicit
 sequence state.
 
-modeld uses it the way it uses the chestnut: it connects while modeld starts (Big Model
-Loading), then the big model drives every frame instead of the on-device one: modeld warps the
-frame, sends it and waits. A slow server means dropped camera frames (Driving Model Lagging); an
-error or a stall makes modeld fall back to the on-device model for the rest of the drive (Big
-Model Failed).
+The connection starts while modeld loads (Big Model Loading). Native V2 submits the local
+graph after sending the request and reads it back after receiving the reply. A slow server
+can drop camera frames (Driving Model Lagging). An error or a stall switches to the on-device
+model for the rest of the drive (Big Model Failed).
 """
 import contextlib
 import http.client
@@ -93,6 +92,10 @@ class GpuOnLan:
     self._seq = 0
     self._sequence_id = random.getrandbits(63)
 
+  @property
+  def connected(self) -> bool:
+    return self._conn is not None
+
   def close(self) -> None:
     conn, self._conn = self._conn, None
     if conn is not None:
@@ -116,6 +119,11 @@ class GpuOnLan:
             clear_turn_desire: bool = False) -> np.ndarray:
     """The big model's raw outputs for this frame (slice with output_slices). Raises if the server
     fails or stalls for TIMEOUT_S."""
+    self.request(new_img, desire, traffic_convention, action_t, clear_turn_desire=clear_turn_desire)
+    return self.receive()
+
+  def request(self, new_img: np.ndarray, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray, *,
+              clear_turn_desire: bool = False) -> None:
     assert self._conn is not None
     tensors = {
       "new_img": new_img,
@@ -133,6 +141,9 @@ class GpuOnLan:
       "Content-Type": "application/octet-stream",
       "Inference-Header-Content-Length": str(header_len),
     })
+
+  def receive(self) -> np.ndarray:
+    assert self._conn is not None
     resp = self._conn.getresponse()
     data = resp.read()
     if resp.status != 200:

@@ -188,11 +188,12 @@ class TestPlainArtifact(OpenpilotTestCase):
       adapter.run_model = mock.Mock()
       client = mock.Mock()
       client.connect.return_value = True
-      model = mock.Mock(adapter=adapter, prev_desire=np.ones(8, np.float32))
+      model = mock.Mock(adapter=adapter, prev_desire=np.ones(8, np.float32), numpy_inputs=adapter.numpy_inputs)
       with mock.patch.object(model_adapters, "BASEDIR", self.tmp.name):
         assert prepare_native_lan(model, client)
       client.connect.assert_called_once()
       client.infer.assert_not_called()
+      client.request.assert_not_called()
       adapter.run_model.assert_called_once()
       assert not adapter.packed_input.any() and not model.prev_desire.any()
       assert not adapter.input_queues["state_feat_q"].numpy().any()

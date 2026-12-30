@@ -212,7 +212,7 @@ class ModelState(ModelStateBase):
       self.numpy_inputs['big_tfm'][:, :] = transforms[self._wide_key].reshape(3, 3)
 
     if remote is not None:
-      # the big model on a computer on the network drives instead of this one (lan gpu); native models only
+      # Native LAN returns exactly one frame with the selected model's layout.
       raw, slices = self.adapter.run(remote)
       outputs = self.parser.parse_outputs({k: raw[np.newaxis, v] for k, v in slices.items()})
     else:
@@ -292,8 +292,12 @@ class ModelState(ModelStateBase):
 
 
 def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
-  # The ready + metadata handshake lets the server start warming up while
-  # QCOM runs its own blank frame. No blank prediction enters the LAN session.
+  # An external feedback input would mix the two networks' private history.
+  if {'prev_feat', 'prev_desired_curv'}.intersection(model.numpy_inputs):
+    cloudlog.warning("gpu on lan: local model needs external feedback, staying local")
+    return False
+  # Complete the handshake before the local warmup. No dummy prediction
+  # enters the server's sequence.
   connected = client.connect(BIG_MODEL_TIMEOUT)
   try:
     model.adapter.warmup_lan()
@@ -306,6 +310,35 @@ def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
     # A reset failure must propagate: the dummy history cannot be used on road.
     model.adapter.reset_warmup_buffers()
     model.prev_desire[:] = 0
+
+
+def infer_native_lan(model: ModelState, client: GpuOnLan, traffic_convention: np.ndarray, action_t: np.ndarray,
+                     clear_turn: bool) -> tuple[np.ndarray, dict[str, slice]]:
+  """Keep the local graph current without blocking the upload or sharing the GPU across threads."""
+  adapter = model.adapter
+  try:
+    client.request(adapter.warp().numpy(), model.numpy_inputs[model.desire_key],
+                   model.numpy_inputs.get('traffic_convention', traffic_convention),
+                   model.numpy_inputs.get('action_t', action_t), clear_turn_desire=clear_turn)
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: request failed, falling back to local")
+
+  # Tinygrad submits asynchronously. Receiving before numpy() lets the TCP
+  # response and QCOM work overlap, with one outstanding request at most.
+  pending = adapter.run()
+  try:
+    remote = client.receive() if client.connected else None
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: reply failed, falling back to local")
+    remote = None
+  finally:
+    local = adapter.finish_lan(pending)
+
+  if remote is None:
+    return local, model.vision_output_slices
+  return remote, client.output_slices
 
 
 def main(demo=False):
@@ -556,16 +589,22 @@ def main(demo=False):
       gpu_on_lan_remote = None
       if gpu_on_lan is not None:
         action_t = np.array([lat_action_t, long_action_t], dtype=np.float32)  # the server model takes it, the local one may not
-        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t, clear=lan_clear_turn: (g.infer(  # noqa: E731
-          m.adapter.warp().numpy(), m.numpy_inputs[m.desire_key], m.numpy_inputs.get('traffic_convention', tc),
-          m.numpy_inputs.get('action_t', at), clear_turn_desire=clear), g.output_slices)
+        gpu_on_lan_remote = partial(infer_native_lan, model, gpu_on_lan, traffic_convention, action_t, lan_clear_turn)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, gpu_on_lan_remote)
-      big_on_lan = gpu_on_lan_remote is not None
+      big_on_lan = gpu_on_lan is not None and gpu_on_lan.connected
+      if gpu_on_lan is not None and not big_on_lan:
+        params.put_bool("GpuOnLanActive", False)
+        gpu_on_lan = None
+        # Don't publish a stale fallback after a stalled request. The local
+        # history is ready for the next frame even when this one is skipped.
+        if time.perf_counter() - mt1 >= DT_MDL:
+          model_output = None
     except Exception:
       big_on_lan = False
       if gpu_on_lan is not None:
         # like a chestnut failure: the on-device model drives for the rest of the drive (Big Model Failed)
         cloudlog.exception("gpu on lan failed, fall back to small")
+        gpu_on_lan.close()
         params.put_bool("GpuOnLanActive", False)
         gpu_on_lan = None
         model_output = None

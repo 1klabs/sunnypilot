@@ -235,15 +235,29 @@ class NativeTinygradAdapter(BaseModelAdapter):
     image = self.warp().numpy()
     if image.dtype != np.uint8 or image.shape != tuple(self.input_shapes['new_img'][0]):
       raise ValueError("invalid LAN warmup image")
-    if not np.isfinite(self.run().numpy()).all():
-      raise ValueError("non-finite local warmup output")
+    self.finish_lan(self.run())
+
+  def finish_lan(self, pending: Tensor) -> np.ndarray:
+    """Finish this local frame before VisionIPC buffers or recurrent state can be reused."""
+    try:
+      out = pending.numpy()
+      if out.dtype != np.float32 or out.shape != self.outputs['outputs'].shape or not np.isfinite(out).all():
+        raise RuntimeError("invalid local LAN prediction")
+      return out.flatten()  # the parser mutates its input
+    except Exception:
+      # run() already swapped the recurrent queues at submission.
+      self._swap_state()
+      raise
+
+  def _swap_state(self) -> None:
+    for name, next_name in self.state_pairs.items():
+      self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
 
   def run(self, remote=None):
     if remote is not None:
-      return remote()  # the big model on a computer on the network drives instead of this one (lan gpu)
+      return remote()  # the LAN callback also submits the local graph once
     self.run_model(host=self.host, **self.input_queues, **self.frame_inputs, output_buffers=self.outputs)
-    for name, next_name in self.state_pairs.items():
-      self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
+    self._swap_state()
     return self.outputs['outputs']
 
 
