@@ -161,6 +161,7 @@ class TestPlainArtifact(OpenpilotTestCase):
 
   def test_lan_warp_loads_before_the_first_frame(self):  # lan gpu loads it while modeld starts, with no camera frame yet
     from openpilot.sunnypilot.modeld_v2 import model_adapters
+    from openpilot.sunnypilot.modeld_v2.modeld import prepare_native_lan
     from tinygrad import Tensor
     models = os.path.join(self.tmp.name, "openpilot/sunnypilot/modeld_v2/models")
     os.makedirs(models, exist_ok=True)
@@ -179,9 +180,22 @@ class TestPlainArtifact(OpenpilotTestCase):
                            "_input_offsets": offsets, "packed_input": packed_input, "host": Tensor(packed_input, device="NPY"),
                            "frames": packed_input[offsets["frames"]:].reshape(2, -1), "warp_frame_size": FRAME_SIZE, "_vision_input_names": ["img", "big_img"],
                            "_road_key": "img", "_wide_key": "big_img",
+                           "input_shapes": {"new_img": ((2, 6, MODEL_H // 2, MODEL_W // 2), np.dtype(np.uint8))},
                            "numpy_inputs": {"tfm": np.ndarray((2, 3, 3), np.float32, packed_input, offsets["tfm"])}}
+      adapter.state_pairs = {"state_feat_q": "next_state_feat_q"}
+      adapter.input_queues = {"state_feat_q": Tensor.zeros(STATE).contiguous().realize()}
+      adapter.outputs = {"outputs": Tensor.zeros(OUT).contiguous().realize(), "next_state_feat_q": Tensor.ones(STATE).contiguous().realize()}
+      adapter.run_model = mock.Mock()
+      client = mock.Mock()
+      client.connect.return_value = True
+      model = mock.Mock(adapter=adapter, prev_desire=np.ones(8, np.float32))
       with mock.patch.object(model_adapters, "BASEDIR", self.tmp.name):
-        adapter.load_lan_warp()
+        assert prepare_native_lan(model, client)
+      client.connect.assert_called_once()
+      client.infer.assert_not_called()
+      adapter.run_model.assert_called_once()
+      assert not adapter.packed_input.any() and not model.prev_desire.any()
+      assert not adapter.input_queues["state_feat_q"].numpy().any()
       assert not adapter.frame_inputs  # the blank frames are gone
       adapter.numpy_inputs["tfm"][:] = np.eye(3)
       adapter.copy_frames(frames)

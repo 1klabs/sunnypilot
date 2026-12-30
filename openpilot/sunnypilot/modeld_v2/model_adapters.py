@@ -225,11 +225,18 @@ class NativeTinygradAdapter(BaseModelAdapter):
     self._lan_input.copy_from(self.host._buffer())
     return self._lan_warp(**self._lan_warp_inputs, **self.frame_inputs)
 
-  def load_lan_warp(self) -> None:
-    # a split-frame warp takes the camera buffers as inputs, and there are none before the first frame: blank ones stand in
+  def warmup_lan(self) -> None:
+    # The separate upload warp and the fused local model both need camera
+    # inputs. Finish their first submissions here, before binding live frames.
     self.copy_frames(self.get_dummy_inputs()[0])
-    self.warp()
-    self.frame_inputs.clear()
+    for name in ('tfm', 'light_tfm'):
+      if name in self.numpy_inputs:
+        self.numpy_inputs[name][:] = np.eye(3, dtype=np.float32)
+    image = self.warp().numpy()
+    if image.dtype != np.uint8 or image.shape != tuple(self.input_shapes['new_img'][0]):
+      raise ValueError("invalid LAN warmup image")
+    if not np.isfinite(self.run().numpy()).all():
+      raise ValueError("non-finite local warmup output")
 
   def run(self, remote=None):
     if remote is not None:

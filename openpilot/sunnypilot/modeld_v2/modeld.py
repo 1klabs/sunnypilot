@@ -291,6 +291,23 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
+def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
+  # The ready + metadata handshake lets the server start warming up while
+  # QCOM runs its own blank frame. No blank prediction enters the LAN session.
+  connected = client.connect(BIG_MODEL_TIMEOUT)
+  try:
+    model.adapter.warmup_lan()
+    return connected
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: native warmup failed, staying local")
+    return False
+  finally:
+    # A reset failure must propagate: the dummy history cannot be used on road.
+    model.adapter.reset_warmup_buffers()
+    model.prev_desire[:] = 0
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -386,12 +403,7 @@ def main(demo=False):
     # loads like the chestnut: Big Model Loading until the server answers, the on-device model if it doesn't
     if model.adapter.is_native:
       gpu_on_lan = GpuOnLan(params.get("GpuOnLanHost") or "usb")  # default: laptop on the USB Ethernet link
-      try:
-        model.adapter.load_lan_warp()  # now, not on the first frame
-      except Exception:
-        cloudlog.exception("gpu on lan: warp failed to load")
-        gpu_on_lan = None
-      if gpu_on_lan is not None and not gpu_on_lan.connect(BIG_MODEL_TIMEOUT):
+      if not prepare_native_lan(model, gpu_on_lan):
         gpu_on_lan = None
     else:
       cloudlog.warning("gpu on lan: a legacy model warps inside its policy, there's no new_img to send")

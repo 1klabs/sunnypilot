@@ -13,6 +13,7 @@ frame, sends it and waits. A slow server means dropped camera frames (Driving Mo
 error or a stall makes modeld fall back to the on-device model for the rest of the drive (Big
 Model Failed).
 """
+import contextlib
 import http.client
 import json
 import random
@@ -91,6 +92,12 @@ class GpuOnLan:
     self._clear_turns = False
     self._seq = 0
     self._sequence_id = random.getrandbits(63)
+
+  def close(self) -> None:
+    conn, self._conn = self._conn, None
+    if conn is not None:
+      with contextlib.suppress(OSError):
+        conn.close()
 
   def connect(self, timeout: float) -> bool:
     """Blocks until the server answers with its model (it loads and warms it up before it listens), or timeout."""
