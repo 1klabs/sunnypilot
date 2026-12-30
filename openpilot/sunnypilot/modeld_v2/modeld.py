@@ -12,6 +12,8 @@ import gc
 import os
 os.environ['GMMU'] = '0'
 from tinygrad.device import Device
+from tinygrad.engine.jit import TinyJit
+from tinygrad.tensor import Tensor
 import numpy as np
 import threading
 import time
@@ -78,6 +80,11 @@ def _find_driving_pkl(bundle):
   return None
 
 
+def _clear_turns(queues: list[Tensor]) -> None:
+  for queue in queues:
+    queue[..., log.Desire.turnLeft:log.Desire.turnRight + 1].assign(0).realize()
+
+
 class FrameMeta:
   frame_id: int = 0
   timestamp_sof: int = 0
@@ -108,6 +115,7 @@ class ModelState(ModelStateBase):
     self.MIN_LAT_CONTROL_SPEED = 0.3
     self.PLANPLUS_CONTROL: float = 1.0
     self.chestnut = chestnut
+    self._clear_turns_jit = TinyJit(_clear_turns)
 
     pkl_path = _find_driving_pkl(model_bundle)
     assert pkl_path is not None, f"No driving pkl found for {'chestnut' if chestnut else 'small model'} — all models must be compiled with compile_modeld.py"
@@ -148,15 +156,22 @@ class ModelState(ModelStateBase):
   def warmup(self) -> None:
     dummy_frames, transforms, dummy_inputs = self.adapter.get_dummy_inputs()
     self.run(dummy_frames, transforms, dummy_inputs)
+    if self.chestnut:
+      for _ in range(2):  # TinyJit compiles on its first two calls
+        self.clear_turn_desire()
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
 
   def clear_turn_desire(self) -> None:
-    for name, queue in self.adapter.input_queues.items():
-      if 'desire' in name and queue.shape[-1] == self.constants.DESIRE_LEN:
-        # written through the host mapping: a tensor op here compiles a kernel mid-drive, ~0.5 s on the first turn
-        history = np.frombuffer(queue.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=queue.dtype.fmt).reshape(queue.shape)
-        history[..., [log.Desire.turnLeft, log.Desire.turnRight]] = 0
+    queues = [queue for name, queue in self.adapter.input_queues.items() if 'desire' in name and queue.shape[-1] == self.constants.DESIRE_LEN]
+    if self.chestnut:
+      # no host mapping over USB: as_memoryview would return a copy
+      self._clear_turns_jit(queues)
+      return
+    for queue in queues:
+      # written through the host mapping: a tensor op here compiles a kernel mid-drive, ~0.5 s on the first turn
+      history = np.frombuffer(queue.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=queue.dtype.fmt).reshape(queue.shape)
+      history[..., [log.Desire.turnLeft, log.Desire.turnRight]] = 0
 
   @property
   def mlsim(self) -> bool:
@@ -197,7 +212,7 @@ class ModelState(ModelStateBase):
       self.numpy_inputs['big_tfm'][:, :] = transforms[self._wide_key].reshape(3, 3)
 
     if remote is not None:
-      # the big model on a computer on the network drives instead of this one (lan gpu); native models only
+      # Native LAN returns exactly one frame with the selected model's layout.
       raw, slices = self.adapter.run(remote)
       outputs = self.parser.parse_outputs({k: raw[np.newaxis, v] for k, v in slices.items()})
     else:
@@ -274,6 +289,56 @@ class ModelState(ModelStateBase):
         desired_curvature = prev_action.desiredCurvature
 
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
+
+
+def prepare_native_lan(model: ModelState, client: GpuOnLan) -> bool:
+  # An external feedback input would mix the two networks' private history.
+  if {'prev_feat', 'prev_desired_curv'}.intersection(model.numpy_inputs):
+    cloudlog.warning("gpu on lan: local model needs external feedback, staying local")
+    return False
+  # Complete the handshake before the local warmup. No dummy prediction
+  # enters the server's sequence.
+  connected = client.connect(BIG_MODEL_TIMEOUT)
+  try:
+    model.adapter.warmup_lan()
+    return connected
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: native warmup failed, staying local")
+    return False
+  finally:
+    # A reset failure must propagate: the dummy history cannot be used on road.
+    model.adapter.reset_warmup_buffers()
+    model.prev_desire[:] = 0
+
+
+def infer_native_lan(model: ModelState, client: GpuOnLan, traffic_convention: np.ndarray, action_t: np.ndarray,
+                     clear_turn: bool) -> tuple[np.ndarray, dict[str, slice]]:
+  """Keep the local graph current without blocking the upload or sharing the GPU across threads."""
+  adapter = model.adapter
+  try:
+    client.request(adapter.warp().numpy(), model.numpy_inputs[model.desire_key],
+                   model.numpy_inputs.get('traffic_convention', traffic_convention),
+                   model.numpy_inputs.get('action_t', action_t), clear_turn_desire=clear_turn)
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: request failed, falling back to local")
+
+  # Tinygrad submits asynchronously. Receiving before numpy() lets the TCP
+  # response and QCOM work overlap, with one outstanding request at most.
+  pending = adapter.run()
+  try:
+    remote = client.receive() if client.connected else None
+  except Exception:
+    client.close()
+    cloudlog.exception("gpu on lan: reply failed, falling back to local")
+    remote = None
+  finally:
+    local = adapter.finish_lan(pending)
+
+  if remote is None:
+    return local, model.vision_output_slices
+  return remote, client.output_slices
 
 
 def main(demo=False):
@@ -371,12 +436,7 @@ def main(demo=False):
     # loads like the chestnut: Big Model Loading until the server answers, the on-device model if it doesn't
     if model.adapter.is_native:
       gpu_on_lan = GpuOnLan(params.get("GpuOnLanHost") or "usb")  # default: laptop on the USB Ethernet link
-      try:
-        model.adapter.load_lan_warp()  # now, not on the first frame
-      except Exception:
-        cloudlog.exception("gpu on lan: warp failed to load")
-        gpu_on_lan = None
-      if gpu_on_lan is not None and not gpu_on_lan.connect(BIG_MODEL_TIMEOUT):
+      if not prepare_native_lan(model, gpu_on_lan):
         gpu_on_lan = None
     else:
       cloudlog.warning("gpu on lan: a legacy model warps inside its policy, there's no new_img to send")
@@ -420,6 +480,7 @@ def main(demo=False):
   blendful = Blendful()
   blendful_enabled = False
   turn_clear_pending = False
+  turn_clear_due = False
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -517,21 +578,33 @@ def main(demo=False):
 
     mt1 = time.perf_counter()
     try:
+      lan_clear_turn = turn_clear_due
+      if turn_clear_due:
+        turn_clear_due = False
+        # small model first: it takes over if the chestnut clear raises
+        for turn_model in filter(None, (small_model, model)):
+          turn_model.clear_turn_desire()
       send_chestnut = (chestnut_state is not None and
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       gpu_on_lan_remote = None
       if gpu_on_lan is not None:
         action_t = np.array([lat_action_t, long_action_t], dtype=np.float32)  # the server model takes it, the local one may not
-        gpu_on_lan_remote = lambda m=model, g=gpu_on_lan, tc=traffic_convention, at=action_t: (g.infer(  # noqa: E731
-          m.adapter.warp().numpy(), m.numpy_inputs[m.desire_key], m.numpy_inputs.get('traffic_convention', tc),
-          m.numpy_inputs.get('action_t', at)), g.output_slices)
+        gpu_on_lan_remote = partial(infer_native_lan, model, gpu_on_lan, traffic_convention, action_t, lan_clear_turn)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, gpu_on_lan_remote)
-      big_on_lan = gpu_on_lan_remote is not None
+      big_on_lan = gpu_on_lan is not None and gpu_on_lan.connected
+      if gpu_on_lan is not None and not big_on_lan:
+        params.put_bool("GpuOnLanActive", False)
+        gpu_on_lan = None
+        # Don't publish a stale fallback after a stalled request. The local
+        # history is ready for the next frame even when this one is skipped.
+        if time.perf_counter() - mt1 >= DT_MDL:
+          model_output = None
     except Exception:
       big_on_lan = False
       if gpu_on_lan is not None:
         # like a chestnut failure: the on-device model drives for the rest of the drive (Big Model Failed)
         cloudlog.exception("gpu on lan failed, fall back to small")
+        gpu_on_lan.close()
         params.put_bool("GpuOnLanActive", False)
         gpu_on_lan = None
         model_output = None
@@ -565,6 +638,8 @@ def main(demo=False):
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
       modelv2_send.modelV2.big = model.chestnut or big_on_lan
+      if big_on_lan:
+        drivingdata_send.drivingModelData.big = True
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
@@ -577,8 +652,7 @@ def main(demo=False):
       turn_clear_pending = (turn_clear_pending or turn_active) and DH.turn_frames == 0
       if turn_clear_pending and desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight] < 0.1:
         turn_clear_pending = False
-        for turn_model in filter(None, (model, small_model)):
-          turn_model.clear_turn_desire()
+        turn_clear_due = True
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

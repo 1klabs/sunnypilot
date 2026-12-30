@@ -225,18 +225,39 @@ class NativeTinygradAdapter(BaseModelAdapter):
     self._lan_input.copy_from(self.host._buffer())
     return self._lan_warp(**self._lan_warp_inputs, **self.frame_inputs)
 
-  def load_lan_warp(self) -> None:
-    # a split-frame warp takes the camera buffers as inputs, and there are none before the first frame: blank ones stand in
+  def warmup_lan(self) -> None:
+    # The separate upload warp and the fused local model both need camera
+    # inputs. Finish their first submissions here, before binding live frames.
     self.copy_frames(self.get_dummy_inputs()[0])
-    self.warp()
-    self.frame_inputs.clear()
+    for name in ('tfm', 'light_tfm'):
+      if name in self.numpy_inputs:
+        self.numpy_inputs[name][:] = np.eye(3, dtype=np.float32)
+    image = self.warp().numpy()
+    if image.dtype != np.uint8 or image.shape != tuple(self.input_shapes['new_img'][0]):
+      raise ValueError("invalid LAN warmup image")
+    self.finish_lan(self.run())
+
+  def finish_lan(self, pending: Tensor) -> np.ndarray:
+    """Finish this local frame before VisionIPC buffers or recurrent state can be reused."""
+    try:
+      out = pending.numpy()
+      if out.dtype != np.float32 or out.shape != self.outputs['outputs'].shape or not np.isfinite(out).all():
+        raise RuntimeError("invalid local LAN prediction")
+      return out.flatten()  # the parser mutates its input
+    except Exception:
+      # run() already swapped the recurrent queues at submission.
+      self._swap_state()
+      raise
+
+  def _swap_state(self) -> None:
+    for name, next_name in self.state_pairs.items():
+      self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
 
   def run(self, remote=None):
     if remote is not None:
-      return remote()  # the big model on a computer on the network drives instead of this one (lan gpu)
+      return remote()  # the LAN callback also submits the local graph once
     self.run_model(host=self.host, **self.input_queues, **self.frame_inputs, output_buffers=self.outputs)
-    for name, next_name in self.state_pairs.items():
-      self.input_queues[name], self.outputs[next_name] = self.outputs[next_name], self.input_queues[name]
+    self._swap_state()
     return self.outputs['outputs']
 
 
