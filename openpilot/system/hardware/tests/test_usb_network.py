@@ -48,3 +48,34 @@ def test_adapter_on_the_usb_c_port(tmp_path, monkeypatch):
   assert not usb_network.adapter_present()
   interface("eth0", "a600000.ssusb")
   assert usb_network.adapter_present()
+
+
+def test_dnsmasq_serves_our_address_whatever_the_name():
+  args = usb_network.dnsmasq_args(ipaddress.IPv4Interface("10.47.0.1/24"))
+  assert "--listen-address=10.47.0.1" in args  # usb1 (cdc_ncm) as well as eth0/enx*
+  assert not any(a.startswith("--interface=") for a in args)
+
+
+def test_inference_interface(tmp_path, monkeypatch):
+  def interface(name, kind="1", wireless=False):
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "type").write_text(kind + "\n")
+    (tmp_path / name / "device").mkdir()
+    if wireless:
+      (tmp_path / name / "wireless").mkdir()
+  interface("usb0")
+  interface("usb1")
+  interface("wlan0", wireless=True)
+  interface("rmnet_ipa0", kind="530")
+  (tmp_path / "lo").mkdir()
+  monkeypatch.setattr(usb_network, "NET_PATH", tmp_path)
+  monkeypatch.setattr(usb_network, "adapters", lambda: ["usb1"])
+  assert usb_network.candidates() == ["usb0", "usb1"]
+
+  monkeypatch.setattr(usb_network, "selected_interface", lambda: None)
+  assert usb_network.interfaces() == ["usb1"]
+  assert usb_network.interface_label(None) == "auto (usb1)"
+  monkeypatch.setattr(usb_network, "selected_interface", lambda: "usb0")
+  assert usb_network.interfaces() == ["usb0"]
+  monkeypatch.setattr(usb_network, "selected_interface", lambda: "eth0")  # unplugged
+  assert usb_network.interfaces() == []

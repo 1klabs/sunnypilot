@@ -6,7 +6,10 @@ AX88179, or any CDC-Ether/NCM one; AGNOS has the drivers built in) and an Ethern
 The device takes the address from UsbNetworkAddress (default 10.47.0.1/24, CIDR form) through a
 NetworkManager connection, configured over D-Bus so polkit authorizes it, the same path the
 settings UI uses for tethering. The connection isn't tied to an interface name, so an adapter
-plugged in at any time gets it; the device has no other wired Ethernet.
+plugged in at any time gets it; the device has no other wired Ethernet. An adapter the kernel names
+usb* (cdc_ncm, e.g. the RTL8157 that r8152 doesn't know) is unmanaged by AGNOS's NetworkManager
+config (interface-name:usb*, for the modem's usb0), which D-Bus can't override, so we address it
+ourselves, and hardwared does it again when one is plugged in later.
 
 The laptop gets its address over DHCP from our own dnsmasq. By default it hands out no router
 and no DNS server, so the laptop keeps its own internet connection. With UsbNetworkGateway the
@@ -39,13 +42,45 @@ RULE_TAG = "usb-network"  # iptables comment on every rule we add, so teardown r
 NET_PATH = Path("/sys/class/net")
 
 
+def adapters() -> list[str]:
+  """Interfaces of USB Ethernet adapters on the USB-C port (not the modem, which is on the other controller)."""
+  try:
+    return sorted(net.name for net in NET_PATH.iterdir()
+                  if (net / "device").exists() and (ctrl := controller(net / "device")) is not None and ctrl.name == PRIMARY_USB_CONTROLLER)
+  except OSError:
+    return []
+
+
 def adapter_present() -> bool:
   """A USB Ethernet adapter on the USB-C port. The port is the chestnut's, so its cable isn't one then."""
+  return len(adapters()) > 0
+
+
+def candidates() -> list[str]:
+  """Wired interfaces one can pick as the inference interface: Ethernet with a device, not Wi-Fi."""
   try:
-    return any((ctrl := controller(net / "device")) is not None and ctrl.name == PRIMARY_USB_CONTROLLER
-               for net in NET_PATH.iterdir() if (net / "device").exists())
+    return sorted(net.name for net in NET_PATH.iterdir()
+                  if (net / "device").exists() and not (net / "wireless").exists() and not (net / "phy80211").exists()
+                  and (net / "type").read_text().strip() == "1")  # ARPHRD_ETHER
   except OSError:
-    return False
+    return []
+
+
+def selected_interface() -> str | None:
+  """The inference interface picked in settings (UsbNetworkInterface); None is auto."""
+  return Params().get("UsbNetworkInterface") or None
+
+
+def interface_label(picked: str | None) -> str:
+  """For settings: the picked interface, or what auto finds now."""
+  return picked or f"auto ({', '.join(adapters()) or 'no adapter'})"
+
+
+def interfaces() -> list[str]:
+  """Where the USB network runs: the picked inference interface, else the adapters on the USB-C port."""
+  if (picked := selected_interface()) is None:
+    return adapters()
+  return [picked] if (NET_PATH / picked).exists() else []
 
 
 def parse_address(text: str) -> ipaddress.IPv4Interface | None:
@@ -74,7 +109,7 @@ def dnsmasq_args(address: ipaddress.IPv4Interface, gateway: bool = False) -> lis
   else:
     first, last = net.network_address + 1, address.ip - 1
   args = ["dnsmasq", "--conf-file=/dev/null", "--bind-dynamic",
-          "--interface=eth*", "--interface=enx*", "--except-interface=lo",  # USB Ethernet adapters only
+          f"--listen-address={address.ip}",  # only the adapter has it, whatever the kernel names it (eth*, enx*, usb*)
           f"--dhcp-range={first},{last},{net.netmask},12h",
           f"--dhcp-leasefile={DNSMASQ_LEASES}", f"--pid-file={DNSMASQ_PID}"]
   if gateway:
@@ -119,7 +154,7 @@ def _stop_dnsmasq() -> None:
 
 # NetworkManager over D-Bus (polkit-authorized, like the hotspot)
 
-def _nm_connection(conn, address: ipaddress.IPv4Interface | None) -> str | None:
+def _nm_connection(conn, address: ipaddress.IPv4Interface | None, iface: str | None = None) -> str | None:
   """Finds our connection; with an address, (re)creates it so it matches."""
   from jeepney import DBusAddress, new_method_call
   from openpilot.system.ui.lib.networkmanager import NM, NM_SETTINGS_PATH, NM_SETTINGS_IFACE, NM_CONNECTION_IFACE
@@ -135,10 +170,10 @@ def _nm_connection(conn, address: ipaddress.IPv4Interface | None) -> str | None:
       return path
     ipv4 = current.get('ipv4', {})
     data = ipv4.get('address-data', ('', []))[1]
-    if 'interface-name' not in current['connection'] and data and ipv4.get('method', ('', ''))[1] == method and \
+    if current['connection'].get('interface-name', ('s', None))[1] == iface and data and ipv4.get('method', ('', ''))[1] == method and \
        data[0]['address'][1] == str(address.ip) and data[0]['prefix'][1] == address.network.prefixlen:
       return path
-    conn.send_and_get_reply(new_method_call(addr, 'Delete'))  # subnet changed in settings, or an old shared/gadget one
+    conn.send_and_get_reply(new_method_call(addr, 'Delete'))  # subnet or interface changed in settings, or an old shared/gadget one
   if address is None:
     return None
   connection = {
@@ -147,6 +182,7 @@ def _nm_connection(conn, address: ipaddress.IPv4Interface | None) -> str | None:
       'uuid': ('s', str(uuid.uuid4())),
       'id': ('s', CONNECTION_ID),
       'autoconnect': ('b', True),
+      **({'interface-name': ('s', iface)} if iface else {}),
     },
     'ipv4': {
       'method': ('s', method),
@@ -158,6 +194,65 @@ def _nm_connection(conn, address: ipaddress.IPv4Interface | None) -> str | None:
   return conn.send_and_get_reply(new_method_call(settings, 'AddConnection', 'a{sa{sv}}', (connection,))).body[0]
 
 
+def _nm_managed(conn, iface: str) -> bool:
+  from jeepney import DBusAddress, new_method_call
+  from jeepney.wrappers import DBusErrorResponse, Properties, unwrap_msg
+  from openpilot.system.ui.lib.networkmanager import NM, NM_PATH, NM_IFACE, NM_DEVICE_IFACE
+  try:
+    path = unwrap_msg(conn.send_and_get_reply(new_method_call(DBusAddress(NM_PATH, bus_name=NM, interface=NM_IFACE), 'GetDeviceByIpIface', 's', (iface,))))[0]
+  except DBusErrorResponse:
+    return False  # NetworkManager doesn't know it (yet)
+  return bool(unwrap_msg(conn.send_and_get_reply(Properties(DBusAddress(path, bus_name=NM, interface=NM_DEVICE_IFACE)).get('Managed')))[0][1])
+
+
+def _address_unmanaged(conn, address: ipaddress.IPv4Interface, on: bool = True) -> None:
+  """Interfaces NetworkManager won't take get the address from us. It comes off every other one
+  (an interface picked before), and off all of them when not on."""
+  targets = interfaces() if on else []
+  for iface in candidates():
+    if _nm_managed(conn, iface):
+      continue
+    if iface in targets:
+      subprocess.run(["sudo", "ip", "-4", "addr", "flush", "dev", iface], capture_output=True)
+      subprocess.run(["sudo", "ip", "addr", "add", str(address), "dev", iface], check=True, capture_output=True)
+      subprocess.run(["sudo", "ip", "link", "set", iface, "up"], check=True, capture_output=True)
+    else:
+      subprocess.run(["sudo", "ip", "addr", "del", str(address), "dev", iface], capture_output=True)  # usually not there
+
+
+def address_adapters() -> None:
+  """An adapter plugged in after up() (hardwared)."""
+  from jeepney.io.blocking import open_dbus_connection
+  try:
+    with open_dbus_connection(bus="SYSTEM") as conn:
+      _address_unmanaged(conn, configured_address())
+  except Exception:
+    cloudlog.exception("usb network: addressing an adapter failed")
+
+
+def keep_up(end_event) -> None:
+  """hardwared: up() at boot when turned on, then addresses each adapter plugged in later."""
+  params = Params()
+  if params.get_bool("UsbNetworkEnabled"):
+    up()  # our DHCP server doesn't outlive a reboot
+  seen = _adapter_ids()
+  while not end_event.wait(2.):
+    if (current := _adapter_ids()) != seen and current and params.get_bool("UsbNetworkEnabled"):
+      address_adapters()
+    seen = current
+
+
+def _adapter_ids() -> set[tuple[str, str]]:
+  """(name, ifindex): a replugged adapter gets a new ifindex, often under the same name."""
+  ids = set()
+  for iface in interfaces():
+    try:
+      ids.add((iface, (NET_PATH / iface / "ifindex").read_text().strip()))
+    except OSError:
+      pass
+  return ids
+
+
 def up() -> bool:
   """Idempotent. NetworkManager brings the link up whenever an adapter is plugged in."""
   from jeepney.io.blocking import open_dbus_connection
@@ -166,8 +261,9 @@ def up() -> bool:
     _stop_dnsmasq()
     _remove_nat()
     with open_dbus_connection(bus="SYSTEM") as conn:
-      if _nm_connection(conn, address) is None:
+      if _nm_connection(conn, address, selected_interface()) is None:
         return False
+      _address_unmanaged(conn, address)
     subprocess.run(["sudo", *dnsmasq_args(address, gateway)], check=True, capture_output=True)  # forks into the background
     if gateway:
       _add_nat(address)
@@ -187,6 +283,7 @@ def down() -> None:
     with open_dbus_connection(bus="SYSTEM") as conn:
       if (path := _nm_connection(conn, None)) is not None:
         conn.send_and_get_reply(new_method_call(DBusAddress(path, bus_name=NM, interface=NM_CONNECTION_IFACE), 'Delete'))
+      _address_unmanaged(conn, configured_address(), on=False)
   except Exception:
     cloudlog.exception("usb network: teardown failed")
 
