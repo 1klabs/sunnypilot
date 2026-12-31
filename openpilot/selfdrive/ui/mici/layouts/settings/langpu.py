@@ -1,5 +1,6 @@
 import threading
 import time
+from collections.abc import Callable
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
@@ -7,6 +8,19 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.hardware import usb_network
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
+
+
+class InferenceInterfacePage(NavScroller):
+  def __init__(self, on_select: Callable[[str | None], None]):
+    super().__init__()
+    picked = ui_state.params.get("UsbNetworkInterface") or None
+    check_icon = gui_app.texture("icons_mici/settings/device/up_to_date.png", 64, 64)
+    buttons = []
+    for iface in [None, *usb_network.candidates()]:
+      btn = BigButton(iface or "auto", "" if iface else usb_network.interface_label(None), check_icon if iface == picked else None, scroll=True)
+      btn.set_click_callback(lambda i=iface: self.dismiss(lambda: on_select(i)))
+      buttons.append(btn)
+    self._scroller.add_widgets(buttons)
 
 
 class LanGpuLayoutMici(NavScroller):
@@ -44,6 +58,23 @@ class LanGpuLayoutMici(NavScroller):
                                  description="Plug a USB Ethernet adapter into the device and connect it to the computer with an Ethernet cable " +
                                              "to get a wired network between them.")
 
+    def inference_interface_callback():
+      def on_select(iface: str | None):
+        if iface:
+          ui_state.params.put("UsbNetworkInterface", iface)
+        else:
+          ui_state.params.remove("UsbNetworkInterface")
+        self._interface_btn.set_value(usb_network.interface_label(iface))
+        if ui_state.params.get_bool("UsbNetworkEnabled"):
+          threading.Thread(target=usb_network.up, daemon=True).start()
+      gui_app.push_widget(InferenceInterfacePage(on_select))
+
+    self._interface_btn = BigButton("inference\ninterface", usb_network.interface_label(ui_state.params.get("UsbNetworkInterface") or None),
+                                    description="The network interface to the computer that runs the model. " +
+                                                "Auto: the USB Ethernet adapter on the USB-C port.")
+    self._interface_btn.set_click_callback(inference_interface_callback)
+    self._interface_btn.set_visible(lambda: ui_state.params.get_bool("UsbNetworkEnabled"))
+
     def usb_address_callback():
       def on_confirm(text: str):
         address = usb_network.parse_address(text)
@@ -74,6 +105,7 @@ class LanGpuLayoutMici(NavScroller):
       enabled_toggle,
       self._server_btn,
       usb_toggle,
+      self._interface_btn,
       self._usb_address_btn,
       usb_gateway_toggle,
     ])
@@ -84,6 +116,7 @@ class LanGpuLayoutMici(NavScroller):
     now = time.monotonic()
     if now - self._usb_peer_checked > 2.:
       self._usb_peer_checked = now
+      self._interface_btn.set_value(usb_network.interface_label(ui_state.params.get("UsbNetworkInterface") or None))
       if host := ui_state.params.get("GpuOnLanHost"):
         self._server_btn.set_value(host)
       else:

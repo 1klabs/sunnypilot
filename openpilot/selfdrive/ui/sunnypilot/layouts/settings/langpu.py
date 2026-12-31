@@ -15,6 +15,7 @@ from openpilot.system.ui.sunnypilot.widgets.input_dialog import InputDialogSP
 from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp, toggle_item_sp
 from openpilot.system.ui.widgets import DialogResult, Widget
 from openpilot.system.ui.widgets.confirm_dialog import alert_dialog
+from openpilot.system.ui.widgets.option_dialog import MultiOptionDialog
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
 
@@ -25,6 +26,8 @@ class LanGpuLayout(Widget):
     super().__init__()
     self._usb_peer = ""
     self._usb_peer_checked = 0.
+    self._interface_label = ""
+    self._interface_dialog: MultiOptionDialog | None = None
     self._scroller = Scroller(self._initialize_items(), line_separator=True, spacing=0)
 
   def _initialize_items(self):
@@ -53,6 +56,16 @@ class LanGpuLayout(Widget):
       callback=lambda on: threading.Thread(target=usb_network.up if on else usb_network.down, daemon=True).start(),
     )
 
+    self._interface = button_item_sp(
+      title=lambda: tr("Inference Interface"),
+      button_text=lambda: tr("SELECT"),
+      description=lambda: tr("The network interface to the computer that runs the model. " +
+                             "Auto: the USB Ethernet adapter on the USB-C port."),
+      callback=self._select_interface,
+    )
+    self._interface.action_item.set_value(lambda: self._interface_label)
+    self._interface.set_visible(lambda: ui_state.params.get_bool("UsbNetworkEnabled"))
+
     self._usb_address = button_item_sp(
       title=lambda: tr("USB Network Address"),
       button_text=lambda: tr("EDIT"),
@@ -71,7 +84,7 @@ class LanGpuLayout(Widget):
       callback=lambda _: ui_state.params.get_bool("UsbNetworkEnabled") and threading.Thread(target=usb_network.up, daemon=True).start(),
     )
 
-    return [self._enabled_toggle, self._server, self._usb_network, self._usb_address, self._usb_gateway]
+    return [self._enabled_toggle, self._server, self._usb_network, self._interface, self._usb_address, self._usb_gateway]
 
   def _server_label(self) -> str:
     if host := ui_state.params.get("GpuOnLanHost"):
@@ -84,6 +97,7 @@ class LanGpuLayout(Widget):
     if now - self._usb_peer_checked > 2.:
       self._usb_peer_checked = now
       self._usb_peer = (usb_network.peer_address() or "") if ui_state.params.get_bool("UsbNetworkEnabled") else ""
+      self._interface_label = usb_network.interface_label(ui_state.params.get("UsbNetworkInterface") or None)
     self._usb_address.action_item.set_enabled(ui_state.params.get_bool("UsbNetworkEnabled"))
     self._usb_gateway.action_item.set_enabled(ui_state.params.get_bool("UsbNetworkEnabled"))
 
@@ -91,6 +105,25 @@ class LanGpuLayout(Widget):
   def _edit_server():
     InputDialogSP(tr("Server"), tr("e.g. 192.168.43.100:8000, or empty for the USB network"),
                   current_text=ui_state.params.get("GpuOnLanHost") or "", param="GpuOnLanHost").show()
+
+  def _select_interface(self):
+    auto = usb_network.interface_label(None)
+    options = [auto, *usb_network.candidates()]
+
+    def on_result(result: DialogResult):
+      if result == DialogResult.CONFIRM and self._interface_dialog is not None and self._interface_dialog.selection:
+        if self._interface_dialog.selection == auto:
+          ui_state.params.remove("UsbNetworkInterface")
+        else:
+          ui_state.params.put("UsbNetworkInterface", self._interface_dialog.selection)
+        self._interface_label = usb_network.interface_label(ui_state.params.get("UsbNetworkInterface") or None)
+        if ui_state.params.get_bool("UsbNetworkEnabled"):
+          threading.Thread(target=usb_network.up, daemon=True).start()
+      self._interface_dialog = None
+
+    self._interface_dialog = MultiOptionDialog(tr("Inference Interface"), options, ui_state.params.get("UsbNetworkInterface") or auto,
+                                               callback=on_result)
+    gui_app.push_widget(self._interface_dialog)
 
   @staticmethod
   def _edit_usb_address():
