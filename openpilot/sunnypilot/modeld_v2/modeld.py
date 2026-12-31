@@ -535,8 +535,8 @@ def main(demo=False):
     try:
       if turn_clear_due:
         turn_clear_due = False
-        # small model first: it takes over if the chestnut clear raises
-        for turn_model in filter(None, (small_model, model)):
+        # small model first: it takes over if the chestnut clear raises. The server's goes with this frame.
+        for turn_model in filter(None, (small_model, model, gpu_on_lan)):
           turn_model.clear_turn_desire()
       send_chestnut = (chestnut_state is not None and
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)

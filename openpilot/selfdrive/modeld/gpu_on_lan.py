@@ -5,7 +5,8 @@ Speaks the KServe v2 / Open Inference Protocol over HTTP with the binary tensor 
 extension, and the Triton sequence extension (sequence_id / sequence_start) for the
 model's temporal state. The inputs are the driving model's non-state inputs (new_img, desire,
 traffic_convention, action_t); the server keeps the state_* tensors, like Triton's implicit
-sequence state.
+sequence state. Other request parameters go with a frame only when the server's model metadata
+advertises them (e.g. clear_turn_desire: true).
 
 modeld uses it the way it uses the chestnut: it connects while modeld starts (Big Model
 Loading), then the big model drives every frame instead of the on-device one: modeld warps the
@@ -42,11 +43,12 @@ def parse_host(target: str) -> tuple[str, int]:
   return target, DEFAULT_PORT
 
 
-def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[str, np.ndarray]) -> tuple[bytes, int]:
+def encode_infer_request(seq: int, sequence_id: int, start: bool, tensors: dict[str, np.ndarray],
+                         parameters: dict | None = None) -> tuple[bytes, int]:
   datatypes = {np.dtype(np.uint8): "UINT8", np.dtype(np.float32): "FP32"}
   header = {
     "id": str(seq),
-    "parameters": {"sequence_id": sequence_id, "sequence_start": start, "sequence_end": False},
+    "parameters": {**(parameters or {}), "sequence_id": sequence_id, "sequence_start": start, "sequence_end": False},
     "inputs": [{"name": k, "shape": list(v.shape), "datatype": datatypes[v.dtype],
                 "parameters": {"binary_data_size": v.nbytes}} for k, v in tensors.items()],
     "outputs": [{"name": "outputs", "parameters": {"binary_data": True}}],
@@ -71,6 +73,8 @@ class GpuOnLan:
     self.output_slices: dict[str, slice] = {}  # from the server model's metadata, on connect
     self.model_name: str | None = None  # what the server says it runs, e.g. "Cinque Terre Model v2"
     self._input_shapes: dict[str, list[int]] = {}  # the server model's, from its metadata
+    self.parameters: dict = {}  # the server model's metadata parameters, on connect
+    self._next_parameters: dict = {}  # request parameters for the next frame only
     self._conn: http.client.HTTPConnection | None = None
     self._seq = 0
     self._sequence_id = random.getrandbits(63)
@@ -88,6 +92,19 @@ class GpuOnLan:
           return False
         time.sleep(CONNECT_RETRY_S)
 
+  def supports(self, parameter: str) -> bool:
+    """Whether the server's model metadata advertises this request parameter."""
+    return self.parameters.get(parameter) is True
+
+  def send_with_next_frame(self, **parameters) -> None:
+    """Request parameters for the next frame only. Ones the server doesn't advertise are dropped:
+    it would ignore them, or take them for something else."""
+    self._next_parameters.update({k: v for k, v in parameters.items() if self.supports(k)})
+
+  def clear_turn_desire(self) -> None:
+    """ModelState.clear_turn_desire, on the server's desire history: done before the next frame's desire is appended."""
+    self.send_with_next_frame(clear_turn_desire=True)
+
   def infer(self, new_img: np.ndarray, desire: np.ndarray, traffic_convention: np.ndarray, action_t: np.ndarray) -> np.ndarray:
     """The big model's raw outputs for this frame (slice with output_slices). Raises if the server
     fails or stalls for TIMEOUT_S."""
@@ -102,7 +119,8 @@ class GpuOnLan:
     for name, shape in self._input_shapes.items():
       if name in tensors:
         tensors[name] = tensors[name].reshape(shape)
-    body, header_len = encode_infer_request(self._seq, self._sequence_id, self._seq == 0, tensors)
+    parameters, self._next_parameters = self._next_parameters, {}
+    body, header_len = encode_infer_request(self._seq, self._sequence_id, self._seq == 0, tensors, parameters)
     self._seq += 1
     self._conn.request("POST", f"/v2/models/{MODEL_NAME}/infer", body=body, headers={
       "Content-Type": "application/octet-stream",
@@ -139,7 +157,9 @@ class GpuOnLan:
     slices = json.loads(meta["parameters"]["output_slices"])
     self.output_slices = {k: slice(*v) for k, v in slices.items()}
     self.model_name = meta["parameters"].get("model_name")
+    self.parameters = meta["parameters"]
     self._input_shapes = {i["name"]: i["shape"] for i in meta.get("inputs", [])}
     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    cloudlog.warning(f"gpu on lan: connected to {self.host}:{self.port}, model {meta['parameters'].get('model_checkpoint')}")
+    checkpoint, clears_turns = meta['parameters'].get('model_checkpoint'), self.supports('clear_turn_desire')
+    cloudlog.warning(f"gpu on lan: connected to {self.host}:{self.port}, model {checkpoint}, clear_turn_desire {clears_turns}")
     return conn
