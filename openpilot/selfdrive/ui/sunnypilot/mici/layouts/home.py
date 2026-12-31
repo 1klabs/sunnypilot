@@ -30,15 +30,6 @@ class MiciHomeLayoutSP(MiciHomeLayout):
     self._bt_polled_at = float("-inf")
     self._status_bar_layout.add_widget(self._bluetooth_icon)
 
-  def _update_state(self):
-    super()._update_state()
-    now = time.monotonic()
-    if now - self._bt_polled_at >= BT_POLL_SECONDS:
-      self._bt_polled_at = now
-      state = phone_indicator(read_status(ui_state.params))
-      self._bluetooth_icon.set_visible(state != "hidden")
-      self._bluetooth_icon.set_opacity(1.0 if state == "connected" else BT_WAITING_OPACITY)
-
     # lan gpu: the chestnut's icons with LAN on them, next to them in the status bar
     self._lan_gpu_icon = IconWidget("icons_mici/lan_gpu_green.png", (54, 40))
     self._lan_gpu_loading_icon = IconWidget("icons_mici/lan_gpu.png", (54, 40))
@@ -47,6 +38,15 @@ class MiciHomeLayoutSP(MiciHomeLayout):
     for i, icon in enumerate((self._lan_gpu_icon, self._lan_gpu_loading_icon, self._lan_gpu_failed_icon)):
       self._status_bar_layout.add_widget(icon)
       widgets.insert(widgets.index(self._chestnut_failed_icon) + 1 + i, widgets.pop())
+
+  def _update_state(self):
+    super()._update_state()
+    now = time.monotonic()
+    if now - self._bt_polled_at >= BT_POLL_SECONDS:
+      self._bt_polled_at = now
+      state = phone_indicator(read_status(ui_state.params))
+      self._bluetooth_icon.set_visible(state != "hidden")
+      self._bluetooth_icon.set_opacity(1.0 if state == "connected" else BT_WAITING_OPACITY)
 
   def _set_chestnut_visibility(self):
     usb_connected = ui_state.usb_connected
